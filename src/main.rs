@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod album_view;
+mod download;
+mod immich;
+mod settings;
 
 const HEADER_HEIGHT: f32 = 80.0;
 const HEADER_LOGO_WIDTH: f32 = 117.0 * 1.3 * 1.3;
@@ -8,11 +11,11 @@ const HEADER_ICON_SIZE: f32 = 60.0;
 
 use album_view::AlbumView;
 use chrono::{Datelike, Local};
+use download::{deduplicate_jobs, deduplicate_queue_jobs, sanitize_file_name, DownloadJob};
 use eframe::egui;
-use reqwest::blocking::Client;
-use reqwest::header::{CONTENT_RANGE, RANGE};
-use serde::{Deserialize, Serialize};
+use immich::{parse_next_page, search_items_and_next, Album, Asset, ImmichClient, MediaMode};
 use serde_json::json;
+use settings::{delete_saved_settings, load_saved_settings, normalized_language, save_settings};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
@@ -22,36 +25,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-
-#[derive(Debug, Clone, Deserialize)]
-struct Album {
-    id: String,
-    #[serde(rename = "albumName")]
-    album_name: String,
-    #[serde(rename = "assetCount", default)]
-    asset_count: usize,
-    #[serde(default)]
-    shared: bool,
-    #[serde(rename = "albumThumbnailAssetId", default)]
-    album_thumbnail_asset_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct Asset {
-    id: String,
-    #[serde(rename = "originalFileName", default)]
-    original_file_name: String,
-    #[serde(rename = "deviceAssetId", default)]
-    device_asset_id: String,
-    #[serde(rename = "type", default)]
-    asset_type: String,
-    #[serde(default)]
-    checksum: String,
-    #[serde(rename = "localDateTime", default)]
-    local_date_time: String,
-    #[serde(rename = "fileSizeInByte", default)]
-    file_size_in_byte: i64,
-}
 
 #[derive(Clone)]
 struct SelectableAlbum {
@@ -69,27 +42,11 @@ struct YearBucket {
 }
 
 #[derive(Clone)]
-struct DownloadJob {
-    asset: Asset,
-    folder_name: String,
-    group_name: String,
-    album_position: Option<(usize, usize)>,
-    output_file_name: String,
-}
-
-#[derive(Clone)]
 struct ConflictItem {
     job: DownloadJob,
     selected: bool,
     local_size: u64,
     remote_size: Option<u64>,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum MediaMode {
-    All,
-    Photos,
-    Videos,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -135,281 +92,6 @@ enum DownloadEvent {
         cancelled: bool,
     },
     Error(String),
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct SavedSettings {
-    server: String,
-    #[serde(default)]
-    api_key: String,
-    #[serde(default)]
-    api_key_dpapi: String,
-    #[serde(default)]
-    language: Option<String>,
-    #[serde(default, skip_serializing)]
-    english: Option<bool>,
-}
-
-fn normalized_language(settings: &SavedSettings) -> &'static str {
-    match settings.language.as_deref() {
-        Some("en") => "en",
-        Some("de") => "de",
-        _ if settings.english == Some(true) => "en",
-        _ => "de",
-    }
-}
-
-#[cfg(windows)]
-fn protect_api_key(api_key: &str) -> Result<String, String> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use std::ptr::{null, null_mut};
-    use winapi::shared::minwindef::DWORD;
-    use winapi::um::dpapi::CryptProtectData;
-    use winapi::um::winbase::LocalFree;
-    use winapi::um::wincrypt::DATA_BLOB;
-    const CRYPTPROTECT_UI_FORBIDDEN: DWORD = 0x1;
-
-    let mut input = api_key.as_bytes().to_vec();
-    let mut input_blob = DATA_BLOB {
-        cbData: input.len() as DWORD,
-        pbData: input.as_mut_ptr(),
-    };
-    let mut output_blob = DATA_BLOB {
-        cbData: 0,
-        pbData: null_mut(),
-    };
-
-    let ok = unsafe {
-        CryptProtectData(
-            &mut input_blob,
-            null(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output_blob,
-        )
-    };
-    if ok == 0 {
-        return Err("Windows DPAPI could not encrypt the API key.".to_string());
-    }
-
-    let encrypted = unsafe {
-        std::slice::from_raw_parts(output_blob.pbData, output_blob.cbData as usize).to_vec()
-    };
-    unsafe {
-        LocalFree(output_blob.pbData as *mut _);
-    }
-    Ok(STANDARD.encode(encrypted))
-}
-
-#[cfg(not(windows))]
-fn protect_api_key(_api_key: &str) -> Result<String, String> {
-    Err("DPAPI encryption is only available on Windows.".to_string())
-}
-
-#[cfg(windows)]
-fn unprotect_api_key(encoded: &str) -> Result<String, String> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use std::ptr::null_mut;
-    use winapi::shared::minwindef::DWORD;
-    use winapi::um::dpapi::CryptUnprotectData;
-    use winapi::um::winbase::LocalFree;
-    use winapi::um::wincrypt::DATA_BLOB;
-    const CRYPTPROTECT_UI_FORBIDDEN: DWORD = 0x1;
-
-    let mut encrypted = STANDARD
-        .decode(encoded)
-        .map_err(|e| format!("Invalid encrypted API key: {e}"))?;
-    let mut input_blob = DATA_BLOB {
-        cbData: encrypted.len() as DWORD,
-        pbData: encrypted.as_mut_ptr(),
-    };
-    let mut output_blob = DATA_BLOB {
-        cbData: 0,
-        pbData: null_mut(),
-    };
-
-    let ok = unsafe {
-        CryptUnprotectData(
-            &mut input_blob,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output_blob,
-        )
-    };
-    if ok == 0 {
-        return Err(
-            "Windows DPAPI could not decrypt the API key for this Windows user.".to_string(),
-        );
-    }
-
-    let decrypted = unsafe {
-        std::slice::from_raw_parts(output_blob.pbData, output_blob.cbData as usize).to_vec()
-    };
-    unsafe {
-        LocalFree(output_blob.pbData as *mut _);
-    }
-    String::from_utf8(decrypted).map_err(|e| format!("Decrypted API key is not valid UTF-8: {e}"))
-}
-
-#[cfg(not(windows))]
-fn unprotect_api_key(_encoded: &str) -> Result<String, String> {
-    Err("DPAPI decryption is only available on Windows.".to_string())
-}
-
-#[cfg(windows)]
-fn settings_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(
-        PathBuf::from(appdata)
-            .join("Media_Backup_Manager")
-            .join("settings.json"),
-    )
-}
-
-#[cfg(not(windows))]
-fn settings_path() -> Option<PathBuf> {
-    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-
-    Some(
-        config_dir
-            .join("Media_Backup_Manager")
-            .join("settings.json"),
-    )
-}
-
-#[cfg(windows)]
-fn legacy_settings_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(
-        PathBuf::from(appdata)
-            .join("Immich_Backup_Manager")
-            .join("settings.json"),
-    )
-}
-
-#[cfg(not(windows))]
-fn legacy_settings_path() -> Option<PathBuf> {
-    None
-}
-
-fn load_saved_settings() -> SavedSettings {
-    let Some(path) = settings_path() else {
-        return SavedSettings::default();
-    };
-
-    let (data, migrated_from_legacy) = match fs::read_to_string(&path) {
-        Ok(data) => (data, false),
-        Err(_) => {
-            let Some(old_path) = legacy_settings_path() else {
-                return SavedSettings::default();
-            };
-            let Ok(data) = fs::read_to_string(&old_path) else {
-                return SavedSettings::default();
-            };
-            (data, true)
-        }
-    };
-
-    let mut settings: SavedSettings = serde_json::from_str(&data).unwrap_or_default();
-
-    if !settings.api_key_dpapi.trim().is_empty() {
-        settings.api_key = unprotect_api_key(&settings.api_key_dpapi).unwrap_or_default();
-        if migrated_from_legacy && !settings.api_key.trim().is_empty() {
-            let _ = save_settings(
-                &settings.server,
-                &settings.api_key,
-                normalized_language(&settings),
-            );
-        }
-        return settings;
-    }
-
-    // Automatic one-time migration from older plaintext settings.
-    if !settings.api_key.trim().is_empty() {
-        let plaintext_key = settings.api_key.clone();
-        if let Ok(encrypted) = protect_api_key(&plaintext_key) {
-            settings.api_key_dpapi = encrypted;
-            settings.api_key.clear();
-            if let Ok(json) = serde_json::to_string_pretty(&settings) {
-                let _ = fs::write(&path, json);
-            }
-            settings.api_key = plaintext_key;
-        }
-    }
-
-    if migrated_from_legacy && !settings.api_key.trim().is_empty() {
-        let _ = save_settings(
-            &settings.server,
-            &settings.api_key,
-            normalized_language(&settings),
-        );
-    }
-
-    settings
-}
-
-fn save_settings(server: &str, api_key: &str, language: &str) -> Result<(), String> {
-    let path = settings_path().ok_or_else(|| {
-        if cfg!(windows) {
-            "APPDATA-Ordner wurde nicht gefunden.".to_string()
-        } else {
-            "Linux-Konfigurationsordner konnte nicht bestimmt werden.".to_string()
-        }
-    })?;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-
-    #[cfg(windows)]
-    let settings = SavedSettings {
-        server: server.to_string(),
-        api_key: String::new(),
-        api_key_dpapi: protect_api_key(api_key)?,
-        language: Some(language.to_string()),
-        english: None,
-    };
-
-    #[cfg(not(windows))]
-    let settings = SavedSettings {
-        server: server.to_string(),
-        api_key: api_key.to_string(),
-        api_key_dpapi: String::new(),
-        language: Some(language.to_string()),
-        english: None,
-    };
-
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| e.to_string())?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    }
-
-    Ok(())
-}
-
-fn delete_saved_settings() -> Result<(), String> {
-    let Some(path) = settings_path() else {
-        return Ok(());
-    };
-
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.to_string()),
-    }
 }
 
 struct ImmichApp {
@@ -543,34 +225,6 @@ impl Default for ImmichApp {
 }
 
 impl ImmichApp {
-    fn client(&self) -> Result<Client, String> {
-        Client::builder()
-            .timeout(Duration::from_secs(600))
-            .build()
-            .map_err(|e| e.to_string())
-    }
-
-    fn base_url(&self) -> Result<String, String> {
-        let s = self.server.trim().trim_end_matches('/').to_string();
-        if s.is_empty() {
-            return Err("Bitte Immich-Serveradresse eingeben.".to_string());
-        }
-        if s.starts_with("http://") || s.starts_with("https://") {
-            Ok(s)
-        } else {
-            Ok(format!("http://{}", s))
-        }
-    }
-
-    fn ensure_api_key(&self) -> Result<&str, String> {
-        let key = self.api_key.trim();
-        if key.is_empty() {
-            Err("Bitte API-Key eingeben.".to_string())
-        } else {
-            Ok(key)
-        }
-    }
-
     fn apply_style(ctx: &egui::Context, dark_mode: bool) {
         let mut style = (*ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 7.0);
@@ -661,29 +315,11 @@ impl ImmichApp {
         egui::Color32::from_rgb(10, 159, 166)
     }
 
-    fn media_matches(asset: &Asset, mode: MediaMode) -> bool {
-        match mode {
-            MediaMode::All => true,
-            MediaMode::Photos => asset.asset_type == "IMAGE",
-            MediaMode::Videos => asset.asset_type == "VIDEO",
-        }
-    }
-
     fn load_albums(&mut self) -> Result<(), String> {
-        let base = self.base_url()?;
-        let key = self.ensure_api_key()?.to_string();
-        let client = self.client()?;
+        let client = ImmichClient::new(&self.server, &self.api_key)?;
         self.status = "Verbinde mit Immich ...".to_owned();
 
-        let resp = client
-            .get(format!("{}/api/albums", base))
-            .header("x-api-key", &key)
-            .send()
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?;
-
-        let albums: Vec<Album> = resp.json().map_err(|e| e.to_string())?;
+        let albums = client.albums()?;
         let mut items: Vec<SelectableAlbum> = albums
             .into_iter()
             .filter(|a| (a.shared && self.shared_albums) || (!a.shared && self.own_albums))
@@ -703,11 +339,11 @@ impl ImmichApp {
         let count = items.len();
         self.albums = items;
         self.status = format!("Verbindung erfolgreich. {} Album/Alben geladen.", count);
-        self.start_thumbnail_loading(&base, &key, &client);
+        self.start_thumbnail_loading(&client);
         Ok(())
     }
 
-    fn start_thumbnail_loading(&mut self, base: &str, api_key: &str, client: &Client) {
+    fn start_thumbnail_loading(&mut self, client: &ImmichClient) {
         let jobs: Vec<(String, Option<String>)> = self
             .albums
             .iter()
@@ -735,8 +371,6 @@ impl ImmichApp {
             let queue = Arc::clone(&queue);
             let tx = tx.clone();
             let client = client.clone();
-            let base = base.to_string();
-            let api_key = api_key.to_string();
 
             thread::spawn(move || loop {
                 let job = queue.lock().ok().and_then(|mut q| q.pop_front());
@@ -748,28 +382,7 @@ impl ImmichApp {
                     if let Some(id) = known_thumbnail_id.filter(|id| !id.trim().is_empty()) {
                         Some(id)
                     } else {
-                        client
-                            .get(format!("{}/api/albums/{}", base, album_id))
-                            .header("x-api-key", &api_key)
-                            .send()
-                            .and_then(|r| r.error_for_status())
-                            .ok()
-                            .and_then(|r| r.json::<serde_json::Value>().ok())
-                            .and_then(|value| {
-                                value
-                                    .get("albumThumbnailAssetId")
-                                    .and_then(|x| x.as_str())
-                                    .map(str::to_string)
-                                    .or_else(|| {
-                                        value
-                                            .get("assets")
-                                            .and_then(|x| x.as_array())
-                                            .and_then(|items| items.first())
-                                            .and_then(|asset| asset.get("id"))
-                                            .and_then(|x| x.as_str())
-                                            .map(str::to_string)
-                                    })
-                            })
+                        client.album_thumbnail_id(&album_id)
                     };
 
                 let Some(thumbnail_id) = thumbnail_id else {
@@ -777,22 +390,9 @@ impl ImmichApp {
                     continue;
                 };
 
-                let result = client
-                    .get(format!(
-                        "{}/api/assets/{}/thumbnail?size=thumbnail",
-                        base, thumbnail_id
-                    ))
-                    .header("x-api-key", &api_key)
-                    .send()
-                    .and_then(|r| r.error_for_status())
-                    .and_then(|r| r.bytes());
-
-                match result {
+                match client.thumbnail_bytes(&thumbnail_id) {
                     Ok(bytes) => {
-                        let _ = tx.send(ThumbnailEvent::Loaded {
-                            album_id,
-                            bytes: bytes.to_vec(),
-                        });
+                        let _ = tx.send(ThumbnailEvent::Loaded { album_id, bytes });
                     }
                     Err(_) => {
                         let _ = tx.send(ThumbnailEvent::Failed);
@@ -836,9 +436,7 @@ impl ImmichApp {
     }
 
     fn load_no_album_years(&mut self) -> Result<(), String> {
-        let base = self.base_url()?;
-        let key = self.ensure_api_key()?.to_string();
-        let client = self.client()?;
+        let client = ImmichClient::new(&self.server, &self.api_key)?;
         self.no_album_assets.clear();
         self.year_buckets.clear();
         self.status = "Lade Fotos ohne Album nach Jahr ...".to_owned();
@@ -852,27 +450,18 @@ impl ImmichApp {
             }
 
             let body = json!({"isNotInAlbum": true, "page": page, "size": 1000});
-            let resp = client
-                .post(format!("{}/api/search/metadata", base))
-                .header("x-api-key", &key)
-                .json(&body)
-                .send()
-                .map_err(|e| e.to_string())?
-                .error_for_status()
-                .map_err(|e| e.to_string())?;
-
-            let value: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
-            let (items, next_page) = Self::search_items_and_next(&value);
+            let value = client.search_metadata(&body)?;
+            let (items, next_page) = search_items_and_next(&value);
             let assets: Vec<Asset> = serde_json::from_value(items).map_err(|e| e.to_string())?;
             let returned_count = assets.len();
 
             for asset in assets {
-                if Self::media_matches(&asset, self.media_mode) {
+                if self.media_mode.matches(&asset) {
                     self.no_album_assets.push(asset);
                 }
             }
 
-            if let Some(next) = Self::parse_next_page(next_page) {
+            if let Some(next) = parse_next_page(next_page) {
                 if next == page {
                     break;
                 }
@@ -895,9 +484,7 @@ impl ImmichApp {
     }
 
     fn load_all_assets_by_year(&mut self) -> Result<(), String> {
-        let base = self.base_url()?;
-        let key = self.ensure_api_key()?.to_string();
-        let client = self.client()?;
+        let client = ImmichClient::new(&self.server, &self.api_key)?;
 
         self.all_assets.clear();
         self.all_year_buckets.clear();
@@ -919,26 +506,17 @@ impl ImmichApp {
                 "size": 1000
             });
 
-            let resp = client
-                .post(format!("{}/api/search/metadata", base))
-                .header("x-api-key", &key)
-                .json(&body)
-                .send()
-                .map_err(|e| e.to_string())?
-                .error_for_status()
-                .map_err(|e| e.to_string())?;
-
-            let value: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
-            let (items, next_page) = Self::search_items_and_next(&value);
+            let value = client.search_metadata(&body)?;
+            let (items, next_page) = search_items_and_next(&value);
             let assets: Vec<Asset> = serde_json::from_value(items).map_err(|e| e.to_string())?;
 
             for asset in assets {
-                if Self::media_matches(&asset, self.media_mode) {
+                if self.media_mode.matches(&asset) {
                     self.all_assets.push(asset);
                 }
             }
 
-            if let Some(next) = Self::parse_next_page(next_page) {
+            if let Some(next) = parse_next_page(next_page) {
                 if next == page {
                     break;
                 }
@@ -970,7 +548,7 @@ impl ImmichApp {
         let mut map: BTreeMap<String, (usize, i64)> = BTreeMap::new();
 
         for asset in &self.all_assets {
-            let year = Self::asset_year(asset);
+            let year = asset.year();
             let entry = map.entry(year).or_insert((0, 0));
             entry.0 += 1;
             entry.1 += asset.file_size_in_byte.max(0);
@@ -988,30 +566,6 @@ impl ImmichApp {
             .collect();
     }
 
-    fn search_items_and_next(
-        value: &serde_json::Value,
-    ) -> (serde_json::Value, Option<serde_json::Value>) {
-        if let Some(assets) = value.get("assets") {
-            (
-                assets.get("items").cloned().unwrap_or_else(|| json!([])),
-                assets.get("nextPage").cloned(),
-            )
-        } else {
-            (
-                value.get("items").cloned().unwrap_or_else(|| json!([])),
-                value.get("nextPage").cloned(),
-            )
-        }
-    }
-
-    fn parse_next_page(value: Option<serde_json::Value>) -> Option<i64> {
-        match value {
-            Some(serde_json::Value::Number(n)) => n.as_i64(),
-            Some(serde_json::Value::String(s)) => s.parse::<i64>().ok(),
-            _ => None,
-        }
-    }
-
     fn rebuild_year_buckets(&mut self) {
         let selected: HashSet<String> = self
             .year_buckets
@@ -1021,7 +575,7 @@ impl ImmichApp {
             .collect();
         let mut map: BTreeMap<String, (usize, i64)> = BTreeMap::new();
         for asset in &self.no_album_assets {
-            let year = Self::asset_year(asset);
+            let year = asset.year();
             let entry = map.entry(year).or_insert((0, 0));
             entry.0 += 1;
             entry.1 += asset.file_size_in_byte.max(0);
@@ -1036,133 +590,6 @@ impl ImmichApp {
                 total_size,
             })
             .collect();
-    }
-
-    fn asset_file_name(asset: &Asset) -> String {
-        if !asset.original_file_name.trim().is_empty() {
-            return Path::new(&asset.original_file_name)
-                .file_name()
-                .map(|x| x.to_string_lossy().to_string())
-                .unwrap_or_else(|| asset.original_file_name.clone());
-        }
-        if !asset.device_asset_id.trim().is_empty() {
-            return Path::new(&asset.device_asset_id)
-                .file_name()
-                .map(|x| x.to_string_lossy().to_string())
-                .unwrap_or_else(|| asset.device_asset_id.clone());
-        }
-        format!("{}.bin", asset.id)
-    }
-
-    fn asset_year(asset: &Asset) -> String {
-        let dt = asset.local_date_time.trim();
-        if dt.len() >= 4 && dt.chars().take(4).all(|c| c.is_ascii_digit()) {
-            return dt[0..4].to_string();
-        }
-        let name = Self::asset_file_name(asset);
-        let digits: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
-        for i in 0..digits.len().saturating_sub(3) {
-            let part = &digits[i..i + 4];
-            if let Ok(year) = part.parse::<i32>() {
-                if (1900..=2100).contains(&year) {
-                    return part.to_string();
-                }
-            }
-        }
-        "Unbekannt".to_string()
-    }
-
-    fn sanitize_file_name(name: &str) -> String {
-        let bad = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-        let mut out: String = name
-            .chars()
-            .map(|c| if bad.contains(&c) || c < ' ' { '_' } else { c })
-            .collect();
-        while out.ends_with('.') || out.ends_with(' ') {
-            out.pop();
-        }
-        if out.is_empty() {
-            "Unbenannt".to_string()
-        } else {
-            out
-        }
-    }
-
-    fn deduplicate_jobs(jobs: Vec<DownloadJob>) -> Vec<DownloadJob> {
-        let mut best: HashMap<String, DownloadJob> = HashMap::new();
-        for job in jobs {
-            let key = format!(
-                "{}|{}",
-                job.folder_name.to_lowercase(),
-                job.asset.id
-            );
-            match best.get(&key) {
-                Some(existing)
-                    if existing.asset.file_size_in_byte >= job.asset.file_size_in_byte => {}
-                _ => {
-                    best.insert(key, job);
-                }
-            }
-        }
-        best.into_values().collect()
-    }
-
-    fn deduplicate_queue_jobs(jobs: Vec<DownloadJob>) -> Vec<DownloadJob> {
-        // Dieselbe Immich-Datei darf pro Zielordner nur einmal verarbeitet werden.
-        // Verschiedene Assets mit gleichem Originalnamen bleiben erhalten; ihre
-        // Zielnamen werden unten eindeutig gemacht.
-        let mut by_asset_and_folder: HashMap<String, DownloadJob> = HashMap::new();
-
-        for job in jobs {
-            let key = format!(
-                "{}|{}",
-                job.folder_name.to_lowercase(),
-                job.asset.id
-            );
-
-            match by_asset_and_folder.get(&key) {
-                Some(existing)
-                    if existing.asset.file_size_in_byte >= job.asset.file_size_in_byte => {}
-                _ => {
-                    by_asset_and_folder.insert(key, job);
-                }
-            }
-        }
-
-        let mut used_paths = HashSet::new();
-        let mut result = Vec::new();
-        for mut job in by_asset_and_folder.into_values() {
-            let original_name = Self::sanitize_file_name(&Self::asset_file_name(&job.asset));
-            let (stem, extension) = match original_name.rsplit_once('.') {
-                Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
-                    (stem.to_string(), format!(".{}", extension))
-                }
-                _ => (original_name.clone(), String::new()),
-            };
-            let mut file_name = original_name;
-            let mut suffix = 0;
-            loop {
-                let path_key = format!(
-                    "{}\\{}",
-                    job.folder_name.to_lowercase(),
-                    file_name.to_lowercase()
-                );
-                if used_paths.insert(path_key) {
-                    break;
-                }
-                suffix += 1;
-                let extra = if suffix == 1 {
-                    job.asset.id.clone()
-                } else {
-                    format!("{}-{}", job.asset.id, suffix)
-                };
-                file_name = format!("{}_{}{}", stem, extra, extension);
-            }
-            job.output_file_name = file_name;
-            result.push(job);
-        }
-
-        result
     }
 
     fn format_bytes_i64(bytes: i64) -> String {
@@ -1183,101 +610,6 @@ impl ImmichApp {
         } else {
             format!("{:.1} GB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
         }
-    }
-
-    fn remote_original_size(
-        client: &Client,
-        base: &str,
-        api_key: &str,
-        asset_id: &str,
-    ) -> Option<u64> {
-        let url = format!("{}/api/assets/{}/original", base, asset_id);
-
-        // Zuerst HEAD versuchen: schnell und ohne Dateidaten.
-        if let Ok(response) = client.head(&url).header("x-api-key", api_key).send() {
-            if response.status().is_success() {
-                if let Some(len) = response.content_length() {
-                    if len > 0 {
-                        return Some(len);
-                    }
-                }
-            }
-        }
-
-        // Falls HEAD nicht unterstützt wird: nur das erste Byte anfordern.
-        // Aus "Content-Range: bytes 0-0/GESAMT" lässt sich die echte
-        // Größe bestimmen, ohne die komplette Datei herunterzuladen.
-        if let Ok(response) = client
-            .get(&url)
-            .header("x-api-key", api_key)
-            .header(RANGE, "bytes=0-0")
-            .send()
-        {
-            if response.status().is_success()
-                || response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-            {
-                if let Some(value) = response.headers().get(CONTENT_RANGE) {
-                    if let Ok(text) = value.to_str() {
-                        if let Some(total) = text.rsplit('/').next() {
-                            if total != "*" {
-                                if let Ok(size) = total.parse::<u64>() {
-                                    if size > 0 {
-                                        return Some(size);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Manche Server ignorieren Range und liefern bei GET trotzdem
-                // einen korrekten Content-Length-Header.
-                if let Some(len) = response.content_length() {
-                    if len > 1 {
-                        return Some(len);
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
-    fn download_original_with_retries(
-        client: &Client,
-        base: &str,
-        api_key: &str,
-        asset_id: &str,
-        target_path: &Path,
-    ) -> Result<(), String> {
-        let url = format!("{}/api/assets/{}/original", base, asset_id);
-        let mut last_error = String::from("unbekannter Downloadfehler");
-
-        for attempt in 0..3 {
-            let result = client
-                .get(&url)
-                .header("x-api-key", api_key)
-                .send()
-                .and_then(|r| r.error_for_status());
-
-            match result {
-                Ok(mut response) => match fs::File::create(target_path) {
-                    Ok(mut file) => match response.copy_to(&mut file) {
-                        Ok(_) => return Ok(()),
-                        Err(error) => last_error = error.to_string(),
-                    },
-                    Err(error) => return Err(error.to_string()),
-                },
-                Err(error) => last_error = error.to_string(),
-            }
-
-            if attempt < 2 {
-                thread::sleep(Duration::from_millis(250 * (attempt + 1) as u64));
-            }
-        }
-
-        let _ = fs::remove_file(target_path);
-        Err(last_error)
     }
 
     fn selected_album_count(&self) -> usize {
@@ -1302,8 +634,7 @@ impl ImmichApp {
             return Err("Bitte zuerst ein Download-Verzeichnis auswählen.".to_string());
         }
 
-        let base = self.base_url()?;
-        let api_key = self.ensure_api_key()?.to_string();
+        let client = ImmichClient::new(&self.server, &self.api_key)?;
         let selected_albums: Vec<Album> = if self.active_tab == ActiveTab::Albums {
             self.albums
                 .iter()
@@ -1370,14 +701,6 @@ impl ImmichApp {
         self.status = "Download gestartet ...".to_string();
 
         thread::spawn(move || {
-            let client = match Client::builder().timeout(Duration::from_secs(600)).build() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(DownloadEvent::Error(e.to_string()));
-                    return;
-                }
-            };
-
             if let Err(e) = fs::create_dir_all(&target_dir) {
                 let _ = tx.send(DownloadEvent::Error(format!(
                     "Zielordner konnte nicht erstellt werden: {}",
@@ -1418,14 +741,7 @@ impl ImmichApp {
                     }
 
                     let body = json!({"albumIds": [album.id.clone()], "page": page, "size": 1000});
-                    let resp = client
-                        .post(format!("{}/api/search/metadata", base))
-                        .header("x-api-key", &api_key)
-                        .json(&body)
-                        .send()
-                        .and_then(|r| r.error_for_status());
-
-                    let resp = match resp {
+                    let value = match client.search_metadata(&body) {
                         Ok(v) => v,
                         Err(e) => {
                             let _ = tx.send(DownloadEvent::Error(format!(
@@ -1436,18 +752,7 @@ impl ImmichApp {
                         }
                     };
 
-                    let value: serde_json::Value = match resp.json() {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = tx.send(DownloadEvent::Error(format!(
-                                "Album '{}' lieferte ungültige Daten: {}",
-                                album.album_name, e
-                            )));
-                            return;
-                        }
-                    };
-
-                    let (items, next_page) = Self::search_items_and_next(&value);
+                    let (items, next_page) = search_items_and_next(&value);
                     let assets: Vec<Asset> = match serde_json::from_value(items) {
                         Ok(v) => v,
                         Err(e) => {
@@ -1460,10 +765,10 @@ impl ImmichApp {
                     };
 
                     for asset in assets {
-                        if Self::media_matches(&asset, media_mode) {
+                        if media_mode.matches(&asset) {
                             jobs.push(DownloadJob {
                                 asset,
-                                folder_name: Self::sanitize_file_name(&album.album_name),
+                                folder_name: sanitize_file_name(&album.album_name),
                                 group_name: album.album_name.clone(),
                                 album_position: Some((album_index + 1, album_total)),
                                 output_file_name: String::new(),
@@ -1471,7 +776,7 @@ impl ImmichApp {
                         }
                     }
 
-                    if let Some(next) = Self::parse_next_page(next_page) {
+                    if let Some(next) = parse_next_page(next_page) {
                         page = next;
                     } else {
                         break;
@@ -1481,7 +786,7 @@ impl ImmichApp {
 
             for year in selected_years {
                 for asset in &no_album_assets {
-                    if Self::asset_year(asset) == year && Self::media_matches(asset, media_mode) {
+                    if asset.year() == year && media_mode.matches(asset) {
                         jobs.push(DownloadJob {
                             asset: asset.clone(),
                             folder_name: format!("Ohne Album\\{}", year),
@@ -1495,7 +800,7 @@ impl ImmichApp {
 
             for year in selected_all_years {
                 for asset in &all_assets {
-                    if Self::asset_year(asset) == year && Self::media_matches(asset, media_mode) {
+                    if asset.year() == year && media_mode.matches(asset) {
                         jobs.push(DownloadJob {
                             asset: asset.clone(),
                             folder_name: format!("Alle Fotos nach Jahr\\{}", year),
@@ -1508,13 +813,13 @@ impl ImmichApp {
             }
 
             if deduplicate {
-                jobs = Self::deduplicate_jobs(jobs);
+                jobs = deduplicate_jobs(jobs);
             }
 
             // Unabhängig von der Benutzeroption muss die parallele Queue frei
             // von doppelten Asset-/Zielpfad-Einträgen sein. Unterschiedliche
             // Assets mit gleichem Dateinamen erhalten dabei eindeutige Namen.
-            jobs = Self::deduplicate_queue_jobs(jobs);
+            jobs = deduplicate_queue_jobs(jobs);
 
             if jobs.is_empty() {
                 let _ = tx.send(DownloadEvent::Error(
@@ -1568,8 +873,6 @@ impl ImmichApp {
                     group_jobs,
                     parallel_downloads,
                     &client,
-                    &base,
-                    &api_key,
                     &target_dir,
                     existing_mode,
                     &tx,
@@ -1613,9 +916,7 @@ impl ImmichApp {
     fn download_group_parallel(
         jobs: Vec<DownloadJob>,
         parallel_downloads: usize,
-        client: &Client,
-        base: &str,
-        api_key: &str,
+        client: &ImmichClient,
         target_dir: &str,
         existing_mode: ExistingMode,
         tx: &Sender<DownloadEvent>,
@@ -1638,8 +939,6 @@ impl ImmichApp {
         for _ in 0..worker_count {
             let queue = Arc::clone(&queue);
             let client = client.clone();
-            let base = base.to_string();
-            let api_key = api_key.to_string();
             let target_dir = target_dir.to_string();
             let tx = tx.clone();
             let cancel = Arc::clone(cancel);
@@ -1670,7 +969,7 @@ impl ImmichApp {
                     };
                     active.fetch_add(1, Ordering::Relaxed);
                     let file_name = if job.output_file_name.is_empty() {
-                        Self::asset_file_name(&job.asset)
+                        job.asset.file_name()
                     } else {
                         job.output_file_name.clone()
                     };
@@ -1682,15 +981,14 @@ impl ImmichApp {
                             err.push(format!("{} : {}", file_name, e));
                         }
                     } else {
-                        let target_path = folder.join(Self::sanitize_file_name(&file_name));
+                        let target_path = folder.join(sanitize_file_name(&file_name));
 
                         if target_path.exists() && existing_mode == ExistingMode::Ask {
                             let local_size =
                                 fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
 
                             // Tatsächliche Größe der Immich-Originaldatei ermitteln.
-                            let remote_size =
-                                Self::remote_original_size(&client, &base, &api_key, &job.asset.id);
+                            let remote_size = client.remote_original_size(&job.asset.id);
 
                             // Gleich große Dateien sind für diesen Workflow bereits
                             // vollständig vorhanden und werden automatisch übersprungen.
@@ -1709,13 +1007,7 @@ impl ImmichApp {
                                 skipped.fetch_add(1, Ordering::Relaxed);
                             }
                         } else if !cancel.load(Ordering::Relaxed) {
-                            match Self::download_original_with_retries(
-                                &client,
-                                &base,
-                                &api_key,
-                                &job.asset.id,
-                                &target_path,
-                            ) {
+                            match client.download_original(&job.asset.id, &target_path) {
                                 Ok(()) => {
                                     downloaded.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -1757,8 +1049,7 @@ impl ImmichApp {
             return Err("Ein Download läuft bereits.".to_string());
         }
 
-        let base = self.base_url()?;
-        let api_key = self.ensure_api_key()?.to_string();
+        let client = ImmichClient::new(&self.server, &self.api_key)?;
         let target_dir = self.target_dir.clone();
         let parallel_downloads = self.parallel_downloads.max(1);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1780,13 +1071,6 @@ impl ImmichApp {
         self.progress = 0.0;
 
         thread::spawn(move || {
-            let client = match Client::builder().timeout(Duration::from_secs(600)).build() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(DownloadEvent::Error(e.to_string()));
-                    return;
-                }
-            };
             let total = jobs.len();
             let _ = tx.send(DownloadEvent::Prepared(total));
             let downloaded = Arc::new(AtomicUsize::new(0));
@@ -1801,8 +1085,6 @@ impl ImmichApp {
                 jobs,
                 parallel_downloads,
                 &client,
-                &base,
-                &api_key,
                 &target_dir,
                 ExistingMode::Overwrite,
                 &tx,
@@ -3371,7 +2653,7 @@ impl ImmichApp {
         Path::new(&self.target_dir)
             .join(&item.job.folder_name)
             .join(if item.job.output_file_name.is_empty() {
-                Self::sanitize_file_name(&Self::asset_file_name(&item.job.asset))
+                sanitize_file_name(&item.job.asset.file_name())
             } else {
                 item.job.output_file_name.clone()
             })
@@ -3444,29 +2726,16 @@ impl ImmichApp {
             }
         }
 
-        if let (Ok(base), Ok(key), Ok(client)) =
-            (self.base_url(), self.ensure_api_key(), self.client())
-        {
-            let url = format!(
-                "{}/api/assets/{}/thumbnail?size=thumbnail",
-                base, item.job.asset.id
-            );
-            if let Ok(resp) = client
-                .get(url)
-                .header("x-api-key", key)
-                .send()
-                .and_then(|r| r.error_for_status())
-            {
-                if let Ok(bytes) = resp.bytes() {
-                    if let Some((texture, dims)) = Self::texture_and_size_from_bytes(
-                        ctx,
-                        &format!("conf_remote_{}", item.job.asset.id),
-                        bytes.as_ref(),
-                        false,
-                    ) {
-                        self.conflict_remote_texture = Some(texture);
-                        self.conflict_remote_dims = Some(dims);
-                    }
+        if let Ok(client) = ImmichClient::new(&self.server, &self.api_key) {
+            if let Ok(bytes) = client.thumbnail_bytes(&item.job.asset.id) {
+                if let Some((texture, dims)) = Self::texture_and_size_from_bytes(
+                    ctx,
+                    &format!("conf_remote_{}", item.job.asset.id),
+                    &bytes,
+                    false,
+                ) {
+                    self.conflict_remote_texture = Some(texture);
+                    self.conflict_remote_dims = Some(dims);
                 }
             }
         }
@@ -3544,9 +2813,9 @@ impl ImmichApp {
                         });
                         ui.separator();
                         ui.label(if english {
-                            format!("File: {}", Self::asset_file_name(&item.job.asset))
+                            format!("File: {}", item.job.asset.file_name())
                         } else {
-                            format!("Datei: {}", Self::asset_file_name(&item.job.asset))
+                            format!("Datei: {}", item.job.asset.file_name())
                         });
                     });
                     ui.label(if english {
@@ -3631,7 +2900,7 @@ impl ImmichApp {
                                 ui.add_space(6.0);
                                 draw_preview(ui, self.conflict_local_texture.as_ref());
                                 ui.add_space(8.0);
-                                ui.label(if english { format!("File name: {}", Self::asset_file_name(&item.job.asset)) } else { format!("Dateiname: {}", Self::asset_file_name(&item.job.asset)) });
+                                ui.label(if english { format!("File name: {}", item.job.asset.file_name()) } else { format!("Dateiname: {}", item.job.asset.file_name()) });
                                 ui.label(if english {
                                     format!("Capture time: {}", if item.job.asset.local_date_time.trim().is_empty() { "unknown" } else { &item.job.asset.local_date_time })
                                 } else {
@@ -3665,7 +2934,7 @@ impl ImmichApp {
                                 ui.add_space(6.0);
                                 draw_preview(ui, self.conflict_remote_texture.as_ref());
                                 ui.add_space(8.0);
-                                ui.label(if english { format!("File name: {}", Self::asset_file_name(&item.job.asset)) } else { format!("Dateiname: {}", Self::asset_file_name(&item.job.asset)) });
+                                ui.label(if english { format!("File name: {}", item.job.asset.file_name()) } else { format!("Dateiname: {}", item.job.asset.file_name()) });
                                 ui.label(if english {
                                     format!("Capture time: {}", if item.job.asset.local_date_time.trim().is_empty() { "unknown" } else { &item.job.asset.local_date_time })
                                 } else {
@@ -3758,66 +3027,6 @@ impl ImmichApp {
                 };
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn job(asset_id: &str, folder_name: &str) -> DownloadJob {
-        DownloadJob {
-            asset: Asset {
-                id: asset_id.to_string(),
-                original_file_name: "photo.jpg".to_string(),
-                device_asset_id: String::new(),
-                asset_type: "IMAGE".to_string(),
-                checksum: "same-checksum".to_string(),
-                local_date_time: "2026-01-01T00:00:00Z".to_string(),
-                file_size_in_byte: 100,
-            },
-            folder_name: folder_name.to_string(),
-            group_name: folder_name.to_string(),
-            album_position: None,
-            output_file_name: String::new(),
-        }
-    }
-
-    #[test]
-    fn keeps_duplicate_asset_in_each_album_folder() {
-        let jobs = vec![job("asset-1", "Album A"), job("asset-1", "Album B")];
-
-        assert_eq!(ImmichApp::deduplicate_jobs(jobs).len(), 2);
-    }
-
-    #[test]
-    fn removes_duplicate_asset_within_one_album_folder() {
-        let jobs = vec![job("asset-1", "Album A"), job("asset-1", "Album A")];
-
-        assert_eq!(ImmichApp::deduplicate_jobs(jobs).len(), 1);
-    }
-
-    #[test]
-    fn keeps_distinct_assets_with_same_checksum() {
-        let mut first = job("asset-1", "Album A");
-        first.asset.checksum = "same-checksum".to_string();
-        let mut second = job("asset-2", "Album A");
-        second.asset.checksum = "same-checksum".to_string();
-
-        assert_eq!(ImmichApp::deduplicate_jobs(vec![first, second]).len(), 2);
-    }
-
-    #[test]
-    fn keeps_distinct_assets_with_same_original_filename() {
-        let mut first = job("asset-1", "Album A");
-        first.asset.checksum = "checksum-1".to_string();
-        let mut second = job("asset-2", "Album A");
-        second.asset.checksum = "checksum-2".to_string();
-
-        let jobs = ImmichApp::deduplicate_queue_jobs(vec![first, second]);
-
-        assert_eq!(jobs.len(), 2);
-        assert_ne!(jobs[0].output_file_name, jobs[1].output_file_name);
     }
 }
 
