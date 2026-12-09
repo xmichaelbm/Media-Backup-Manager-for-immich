@@ -59,7 +59,7 @@ Die sechs Screenshots zeigen die aktuelle Oberfläche von Version 1.6.8 auf Deut
 
 ## Overview
 
-**Media Backup Manager** is an independent open-source Windows application for downloading and backing up original photos and videos from a self-hosted Immich installation. It supports complete albums, media without an album grouped by year, and all media grouped by year. Existing local files can be skipped, overwritten, or compared before replacement.
+**Media Backup Manager** is an independent open-source Windows application for downloading and backing up original photos and videos from a self-hosted Immich installation. It supports complete albums, media without an album grouped by year, and all media grouped by year. Existing local files are compared before replacement or overwritten directly; identical files are skipped automatically.
 
 The application communicates with Immich **exclusively through the Immich API**. It does **not** connect directly to the Immich PostgreSQL database and does not modify it.
 
@@ -75,7 +75,7 @@ The application communicates with Immich **exclusively through the Immich API**.
 - Filter year views by photos/videos and own/shared albums
 - Store original files directly without creating an additional ZIP archive
 - Selectable number of parallel downloads
-- Skip, overwrite, or compare already existing local files
+- Compare existing files or overwrite them directly; identical files are skipped automatically
 - Dedicated comparison and duplicate-management windows
 - Correct local preview orientation using EXIF metadata
 - Compact album-cover grid with up to 12 columns on sufficiently wide windows
@@ -98,6 +98,19 @@ Settings location:
 ```
 
 Existing settings from the previous application name are migrated where supported.
+
+## Duplicate handling
+
+Duplicate handling within one download run is automatic and needs no option:
+
+- The **same photo in multiple selected albums or year folders** is downloaded once into **each** target folder. Sharing a photo between albums is a valid scenario, and every album folder stays complete on its own.
+- The same asset is downloaded at most once per folder, even if it appears twice in a selection.
+- **Different photos with the same file name** in the same folder are all kept: the one with the earliest capture date (ties broken by asset ID) keeps the original name, the others receive a unique suffix based on their asset ID, such as `photo_<asset-id>.jpg`. This assignment is deterministic across runs.
+
+Files that already exist in the target folder are handled by the existing-files setting (**Compare / ask** by default, or **Overwrite directly**):
+
+- **Compare / ask:** an existing file with the same size as the remote original is skipped automatically and does not appear in the comparison window. Files with a different size are listed there, and you choose which ones to overwrite.
+- **Overwrite directly:** existing files are downloaded over.
 
 ## Usage
 
@@ -194,7 +207,7 @@ Copyright © 2026 Ralf Ebert.
 
 ## Übersicht
 
-**Media Backup Manager** ist eine unabhängige Open-Source-Windows-Anwendung zum Herunterladen und Sichern von Originalfotos und Originalvideos aus einer selbst betriebenen Immich-Installation. Unterstützt werden vollständige Alben, Medien ohne Album nach Jahr sowie alle Medien nach Jahr. Bereits vorhandene lokale Dateien können übersprungen, überschrieben oder vor dem Ersetzen verglichen werden.
+**Media Backup Manager** ist eine unabhängige Open-Source-Windows-Anwendung zum Herunterladen und Sichern von Originalfotos und Originalvideos aus einer selbst betriebenen Immich-Installation. Unterstützt werden vollständige Alben, Medien ohne Album nach Jahr sowie alle Medien nach Jahr. Bereits vorhandene lokale Dateien werden vor dem Ersetzen verglichen oder direkt überschrieben; identische Dateien werden automatisch übersprungen.
 
 Das Programm kommuniziert **ausschließlich über die Immich-API**. Es gibt **keine direkte Verbindung zur PostgreSQL-Datenbank** von Immich und die Datenbank wird nicht verändert.
 
@@ -210,7 +223,7 @@ Das Programm kommuniziert **ausschließlich über die Immich-API**. Es gibt **ke
 - Filter der Jahresansichten nach Fotos/Videos sowie eigenen/geteilten Alben
 - Speicherung der Originaldateien direkt ohne zusätzliches ZIP-Archiv
 - Einstellbare Anzahl paralleler Downloads
-- Vorhandene Dateien überspringen, überschreiben oder vergleichen
+- Vorhandene Dateien vergleichen oder direkt überschreiben; identische Dateien werden automatisch übersprungen
 - Eigene Vergleichs- und Duplikatfenster
 - Korrekte Ausrichtung lokaler Bildvorschauen anhand von EXIF-Daten
 - Kompaktes Albumcover-Raster mit bis zu 12 Spalten bei ausreichend breiten Fenstern
@@ -233,6 +246,19 @@ Speicherort der Einstellungen:
 ```
 
 Vorhandene Einstellungen unter dem früheren Programmnamen werden soweit unterstützt automatisch übernommen.
+
+## Umgang mit Dubletten
+
+Der Umgang mit Dubletten innerhalb eines Download-Laufs erfolgt automatisch und ohne zusätzliche Option:
+
+- Dasselbe **Foto in mehreren ausgewählten Alben oder Jahresordnern** wird in **jeden** Zielordner einmal heruntergeladen. Ein Foto in mehreren Alben zu teilen ist ein gültiges Szenario, und jeder Album-Ordner bleibt für sich vollständig.
+- Dasselbe Asset wird pro Ordner höchstens einmal geladen, selbst wenn es doppelt in der Auswahl erscheint.
+- **Verschiedene Fotos mit gleichem Dateinamen** im selben Ordner werden alle behalten: Das Foto mit dem frühesten Aufnahmedatum (bei Gleichstand entscheidet die Asset-ID) behält den Originalnamen, die anderen erhalten einen eindeutigen Suffix auf Basis ihrer Asset-ID, z. B. `foto_<asset-id>.jpg`. Diese Zuordnung ist über Läufe hinweg stabil.
+
+Bereits im Zielordner vorhandene Dateien werden über die Einstellung für vorhandene Dateien behandelt (**Vergleichen / nachfragen** als Standard oder **Direkt überschreiben**):
+
+- **Vergleichen / nachfragen:** Eine vorhandene Datei mit derselben Größe wie das Remote-Original wird automatisch übersprungen und erscheint nicht im Vergleichsfenster. Dateien mit abweichender Größe werden dort aufgelistet, und Sie wählen aus, welche überschrieben werden sollen.
+- **Direkt überschreiben:** Vorhandene Dateien werden überschrieben.
 
 ## Verwendung
 

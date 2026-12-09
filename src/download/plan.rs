@@ -34,29 +34,16 @@ pub fn sanitize_file_name(name: &str) -> String {
     }
 }
 
-/// Removes duplicate jobs with the same (folder, asset id) key, keeping the
-/// largest known version of each. Assets shared between albums are kept once
-/// per album folder.
-pub fn deduplicate_jobs(jobs: Vec<DownloadJob>) -> Vec<DownloadJob> {
-    let mut best: HashMap<String, DownloadJob> = HashMap::new();
-    for job in jobs {
-        let key = format!("{}|{}", job.folder_name.to_lowercase(), job.asset.id);
-        match best.get(&key) {
-            Some(existing) if existing.asset.file_size_in_byte >= job.asset.file_size_in_byte => {}
-            _ => {
-                best.insert(key, job);
-            }
-        }
-    }
-    best.into_values().collect()
-}
-
 /// Mandatory queue preparation before parallel downloads:
 ///
-/// 1. The same Immich asset may only be processed once per target folder.
+/// 1. The same Immich asset is processed at most once per target folder —
+///    an asset shared between several selected albums is downloaded once
+///    into each album's folder.
 /// 2. Distinct assets with the same original file name in the same folder
 ///    are all kept, but receive unique output file names so parallel
-///    workers can never write over each other.
+///    workers can never write over each other. Jobs are sorted first, so
+///    the assignment of canonical vs. suffixed names is deterministic
+///    across runs.
 pub fn deduplicate_queue_jobs(jobs: Vec<DownloadJob>) -> Vec<DownloadJob> {
     // Dieselbe Immich-Datei darf pro Zielordner nur einmal verarbeitet werden.
     // Verschiedene Assets mit gleichem Originalnamen bleiben erhalten; ihre
@@ -73,9 +60,26 @@ pub fn deduplicate_queue_jobs(jobs: Vec<DownloadJob>) -> Vec<DownloadJob> {
         }
     }
 
+    // Deterministische Reihenfolge: Die HashMap-Iteration ist zufällig, ohne
+    // Sortierung könnte zwischen Läufen wechseln, welcher Asset den
+    // Originalnamen behält und welcher einen Suffix erhält.
+    let mut ordered: Vec<DownloadJob> = by_asset_and_folder.into_values().collect();
+    ordered.sort_by(|a, b| {
+        (
+            a.folder_name.to_lowercase(),
+            a.asset.local_date_time.clone(),
+            a.asset.id.clone(),
+        )
+            .cmp(&(
+                b.folder_name.to_lowercase(),
+                b.asset.local_date_time.clone(),
+                b.asset.id.clone(),
+            ))
+    });
+
     let mut used_paths = std::collections::HashSet::new();
     let mut result = Vec::new();
-    for mut job in by_asset_and_folder.into_values() {
+    for mut job in ordered {
         let original_name = sanitize_file_name(&job.asset.file_name());
         let (stem, extension) = match original_name.rsplit_once('.') {
             Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
@@ -135,37 +139,47 @@ mod tests {
     fn keeps_duplicate_asset_in_each_album_folder() {
         let jobs = vec![job("asset-1", "Album A"), job("asset-1", "Album B")];
 
-        assert_eq!(deduplicate_jobs(jobs).len(), 2);
+        let planned = deduplicate_queue_jobs(jobs);
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].output_file_name, "photo.jpg");
+        assert_eq!(planned[1].output_file_name, "photo.jpg");
     }
 
     #[test]
     fn removes_duplicate_asset_within_one_album_folder() {
         let jobs = vec![job("asset-1", "Album A"), job("asset-1", "Album A")];
 
-        assert_eq!(deduplicate_jobs(jobs).len(), 1);
-    }
-
-    #[test]
-    fn keeps_distinct_assets_with_same_checksum() {
-        let mut first = job("asset-1", "Album A");
-        first.asset.checksum = "same-checksum".to_string();
-        let mut second = job("asset-2", "Album A");
-        second.asset.checksum = "same-checksum".to_string();
-
-        assert_eq!(deduplicate_jobs(vec![first, second]).len(), 2);
+        assert_eq!(deduplicate_queue_jobs(jobs).len(), 1);
     }
 
     #[test]
     fn keeps_distinct_assets_with_same_original_filename() {
-        let mut first = job("asset-1", "Album A");
-        first.asset.checksum = "checksum-1".to_string();
+        let first = job("asset-1", "Album A");
         let mut second = job("asset-2", "Album A");
-        second.asset.checksum = "checksum-2".to_string();
+        second.asset.local_date_time = "2026-01-02T00:00:00Z".to_string();
 
         let jobs = deduplicate_queue_jobs(vec![first, second]);
 
         assert_eq!(jobs.len(), 2);
         assert_ne!(jobs[0].output_file_name, jobs[1].output_file_name);
+    }
+
+    #[test]
+    fn name_assignment_is_deterministic_across_runs() {
+        // Insertion order reversed must not change who gets the suffix.
+        let mut first = job("asset-1", "Album A");
+        first.asset.local_date_time = "2026-01-01T00:00:00Z".to_string();
+        let mut second = job("asset-2", "Album A");
+        second.asset.local_date_time = "2026-01-02T00:00:00Z".to_string();
+
+        let a = deduplicate_queue_jobs(vec![first.clone(), second.clone()]);
+        let b = deduplicate_queue_jobs(vec![second, first]);
+
+        let names_a: Vec<&str> = a.iter().map(|j| j.output_file_name.as_str()).collect();
+        let names_b: Vec<&str> = b.iter().map(|j| j.output_file_name.as_str()).collect();
+        assert_eq!(names_a, names_b);
+        assert_eq!(names_a[0], "photo.jpg");
+        assert_eq!(names_a[1], "photo_asset-2.jpg");
     }
 
     #[test]

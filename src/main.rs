@@ -11,7 +11,7 @@ const HEADER_ICON_SIZE: f32 = 60.0;
 
 use album_view::AlbumView;
 use chrono::{Datelike, Local};
-use download::{deduplicate_jobs, deduplicate_queue_jobs, sanitize_file_name, DownloadJob};
+use download::{deduplicate_queue_jobs, sanitize_file_name, DownloadJob};
 use eframe::egui;
 use immich::{parse_next_page, search_items_and_next, Album, Asset, ImmichClient, MediaMode};
 use serde_json::json;
@@ -100,7 +100,6 @@ struct ImmichApp {
     show_key: bool,
     own_albums: bool,
     shared_albums: bool,
-    deduplicate: bool,
     album_search: String,
     album_view: AlbumView,
     year_search: String,
@@ -170,7 +169,6 @@ impl Default for ImmichApp {
             show_key: false,
             own_albums: true,
             shared_albums: true,
-            deduplicate: true,
             album_search: String::new(),
             album_view: AlbumView::Covers,
             year_search: String::new(),
@@ -677,7 +675,6 @@ impl ImmichApp {
         let all_assets = self.all_assets.clone();
         let media_mode = self.media_mode;
         let existing_mode = self.existing_mode;
-        let deduplicate = self.deduplicate;
         let parallel_downloads = self.parallel_downloads.max(1);
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_for_thread = Arc::clone(&cancel_flag);
@@ -812,13 +809,11 @@ impl ImmichApp {
                 }
             }
 
-            if deduplicate {
-                jobs = deduplicate_jobs(jobs);
-            }
-
-            // Unabhängig von der Benutzeroption muss die parallele Queue frei
-            // von doppelten Asset-/Zielpfad-Einträgen sein. Unterschiedliche
-            // Assets mit gleichem Dateinamen erhalten dabei eindeutige Namen.
+            // Die Queue muss vor den parallelen Downloads frei von doppelten
+            // Asset-/Zielpfad-Einträgen sein. Ein Asset, das in mehreren
+            // gewählten Alben liegt, wird pro Album-Ordner einmal geholt.
+            // Unterschiedliche Assets mit gleichem Dateinamen erhalten dabei
+            // eindeutige Namen.
             jobs = deduplicate_queue_jobs(jobs);
 
             if jobs.is_empty() {
